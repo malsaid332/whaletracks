@@ -1,0 +1,9 @@
+# Detection outputs (two files exceed GitHub's 100 MB limit; regenerate by rerunning the scripts)
+csv/
+
+# macOS / Python / Office clutter
+.DS_Store
+__pycache__/
+*.pyc
+*.egg-info/
+~$*
