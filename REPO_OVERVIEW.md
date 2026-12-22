@@ -127,7 +127,7 @@ Files ending in `_old.py`, and the `*_Xuyang.py` copies, are older versions kept
 ## Setup and running
 
 ```bash
-conda env create -f environment.yml     # numpy, pandas, scipy, matplotlib, obspy, notebook
+conda env create -f environment.yml     # numpy, pandas, scipy, matplotlib, obspy, notebook, hi
 conda activate whaletracks
 python setup.py develop
 source setup_run.sh                     # adds repo + common_python to PYTHONPATH
