@@ -9,14 +9,16 @@ stores detection metrics in comma-separated variable files.
 @author: wader
 """
 
+import os
 import sys
 
-sys.path.append('/Users/wader/Desktop/whaletracks/') 
+# Repo root (three folders up from this file), so `import whaletracks` works on any machine
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))  # for `import detect_calls`
 
 from obspy.clients.fdsn import Client
 from obspy import UTCDateTime
 import matplotlib.pyplot as plt
-import os
 import numpy as np
 import scipy.signal as sig
 import detect_calls as detect
@@ -37,7 +39,7 @@ location='*'  # '*' for all available locations
 channel= 'HHZ' #Choose channels, "HHZ for seismometer, "HDH" for hydrophone
                       #Check http://ds.iris.edu/mda/OO/ for OOI station channels
 
-CHUNK_FILE = "/Users/mariamalsaid/Documents/whaletracks/csv/CHUNK_fin_nov2025_HHZ_HYSB1.csv" #Name of saved call file
+CHUNK_FILE = "/Users/mariamalsaid/Documents/whaletracks/csv/CHUNK_fin_nov2025_HHZ_HYSB1.csv" #Name of saved chunk call file
 DET_PATH="/Users/mariamalsaid/Documents/whaletracks/csv/fin_nov2025_HHZ_HYSB1.csv" #Final save file
 
 if FINFLAG == False:
@@ -67,18 +69,19 @@ if FINFLAG:
 #DUR = 10 #average duration
 
 
-STARTTIME = ("2025-11-01T00:00:00.000") # for fin max call testing marianas
+STARTTIME = ("2025-11-01T00:00:00.000") 
 ENDTIME = ("2025-12-01T00:00:00.000")
-
-
 
 HALF_HOUR = 1800  # in seconds
 CHUNK_LENGTH=HALF_HOUR  #seconds
 
-#starttime=("2011-10-01T12:00:00.000")
-#endtime=("2012-07-01T12:00:00.000")
 
-#Fin instruments: network ="XF" and station="B19"
+def drop_duplicate_detections(df):
+    """Drop repeated detections (same station and peak time). Times are compared as
+    text because ObsPy UTCDateTime objects can't be used as pandas keys."""
+    key = df[cn.STATION_CODE].astype(str) + '|' + df['peak_time'].astype(str)
+    return df[~key.duplicated()]
+
 
 def main(STARTTIME, ENDTIME,
          client_code=CLIENT_CODE, f0=F0,
@@ -91,17 +94,25 @@ def main(STARTTIME, ENDTIME,
     :param UTCDateTime endtime: ex. ENDTIME = ("2012-03-30T22:38:00.000")
     """
 
-    if os.path.isfile(CHUNK_FILE) and is_restart:
-        analyzers = [pd.read_csv(CHUNK_FILE)]
-    else:
-        analyzers = []
-        
-    client = Client(client_code)
     utcstart = UTCDateTime(STARTTIME)
     utcend = UTCDateTime(ENDTIME)
-
     utcstart_chunk = utcstart
-    utcend_chunk = utcstart + CHUNK_LENGTH
+
+    #On restart, load saved detections and resume at the chunk after the last one saved
+    #(previously it started again at STARTTIME and appended every chunk a second time)
+    if os.path.isfile(chunk_pth) and is_restart:
+        prev = pd.read_csv(chunk_pth)
+        analyzers = [prev] if len(prev) else []
+        if len(prev):
+            last = UTCDateTime(prev['start_time'].max())
+            n_done = int((last - utcstart) // CHUNK_LENGTH) + 1
+            utcstart_chunk = utcstart + max(n_done, 0) * CHUNK_LENGTH
+            print('Restarting from ' + str(utcstart_chunk) + ' (' + str(len(prev)) + ' detections already saved)')
+    else:
+        analyzers = []
+
+    client = Client(client_code)
+    utcend_chunk = utcstart_chunk + CHUNK_LENGTH
     
     #Loop through times between starttime and endtime
     while utcend > utcstart_chunk:
@@ -119,10 +130,10 @@ def main(STARTTIME, ENDTIME,
                                             endtime=utcend_chunk, attach_response=True)
                 st_raw_exist=True
                 retry=5
-            except:
+            except Exception as e:
                 retry=retry+1
                 st_raw_exist=False
-                print("Client failed: Retry " + str(retry) + " of 5 attempts")
+                print("Client failed: Retry " + str(retry) + " of 5 attempts (" + str(e) + ")")
                 
         #Check if waveform data exists        
         if st_raw_exist == False:
@@ -131,16 +142,31 @@ def main(STARTTIME, ENDTIME,
             utcend_chunk=utcend_chunk+CHUNK_LENGTH
             continue
 
-        try:
-            #Remove sensitivity and response, and filter data    
-            st_raw.detrend(type="demean")
-            st_raw.detrend(type="linear")
-            st_raw.remove_response(output='VEL',pre_filt=[1,3,40,45])
-            st_raw.remove_sensitivity()
-        except:
-            #if fails, waits to reset connection then tries again
-            print('Connection reset error, retrying')
-            time.sleep(60*5)
+        #Skip traces that are flat (dead) in the raw counts, before any processing
+        for tr in list(st_raw):
+            if np.ptp(tr.data) == 0:
+                print('Skipping flat trace ' + tr.id)
+                st_raw.remove(tr)
+
+        #Remove instrument response (this already includes the sensitivity, so
+        #remove_sensitivity() is not applied again). Retry a few times, then skip the chunk
+        response_ok = False
+        for attempt in range(1, 4):
+            try:
+                st_proc = st_raw.copy()
+                st_proc.detrend(type="demean")
+                st_proc.detrend(type="linear")
+                st_proc.remove_response(output='VEL',pre_filt=[1,3,40,45])
+                st_raw = st_proc
+                response_ok = True
+                break
+            except Exception as e:
+                print('Response removal failed (' + str(e) + '): retry ' + str(attempt) + ' of 3')
+                time.sleep(60)
+        if not response_ok:
+            print('WARNING: skipping chunk ' + str(utcstart_chunk))
+            utcstart_chunk=utcstart_chunk+CHUNK_LENGTH
+            utcend_chunk=utcend_chunk+CHUNK_LENGTH
             continue
                
         
@@ -156,9 +182,7 @@ def main(STARTTIME, ENDTIME,
     
             tr_filt=tr.copy()
             
-            if len(tr_filt.data) < tr_filt.stats.sampling_rate*60*5: #skip if less than 1 min of data
-                continue
-            if tr_filt.data[0]==tr_filt.data[1]: #skip if data is bad (indicated by constant data)
+            if len(tr_filt.data) < tr_filt.stats.sampling_rate*60*5: #skip if less than 5 min of data
                 continue
 
 
@@ -216,14 +240,12 @@ def main(STARTTIME, ENDTIME,
             #analyzer_j.plot()
 
             #get multipath data for fins
-            if MP_FLAG: #if MP_FLAG is True
+            if MP_FLAG and FINFLAG: #multipaths are only measured for fin calls
                 mp_df = pd.DataFrame(columns=cn.SCM_MULTIPATHS.columns)
                 samples =list(range(0,len(tr_filt.data)))
-                sos = sig.butter(6, np.array([15, 25]), 'bp', fs=tr_filt.stats.sampling_rate, output = 'sos') 
+                sos = sig.butter(6, np.array(snr_limits), 'bp', fs=tr_filt.stats.sampling_rate, output = 'sos') 
                 filtered_data = sig.sosfiltfilt(sos, tr_filt.data)
                 amplitude_envelope = abs(hilbert(filtered_data))
-                sos = sig.butter(30, 25, 'lp', fs=tr_filt.stats.sampling_rate, output = 'sos')
-                #filtered_env = sig.sosfiltfilt(sos, amplitude_envelope)
                 filtered_env = amplitude_envelope
                 #seconds=[s/tr_filt.stats.sampling_rate for s in samples] 
 
@@ -242,10 +264,12 @@ def main(STARTTIME, ENDTIME,
                     #end_seq=min([master_det+dt_down,max(utctimes)])
 
                     #seq_utc = [utctime for utctime in utctimes if start_seq < utctime < end_seq]
-                    seq_samples = [s for s in samples if start_sample < s < end_sample]
-                    seq_seconds = [s/tr_filt.stats.sampling_rate for s in seq_samples]
-                    #samp_seconds = [s-seq_seconds[0] for s in seq_samples]
-                    seq_data = filtered_env[seq_samples]
+                    #Same samples as before (start_sample < s < end_sample), taken by slicing
+                    i0 = int(np.floor(start_sample)) + 1
+                    i1 = int(np.ceil(end_sample))
+                    seq_samples = np.arange(i0, i1)
+                    seq_seconds = list(seq_samples / tr_filt.stats.sampling_rate)
+                    seq_data = filtered_env[i0:i1]
 
                     #xy, x_ind, seq_inds = np.intersect1d(seq_utc, utctimes, return_indices=True)
                     #seq_vals = values[seq_inds]
@@ -310,6 +334,7 @@ def main(STARTTIME, ENDTIME,
             analyzer_j.df['peak_epoch']=peak_epoch
             analyzer_j.df['start_epoch']=start_epoch
             analyzer_j.df['end_epoch']=end_epoch
+            analyzer_j.df['amplitude_db']=db_amps #received level in the SNR band, dB
             analyzers_chunk.append(analyzer_j.df)
 
                       
@@ -318,17 +343,18 @@ def main(STARTTIME, ENDTIME,
         
         #Extend final dataframe with detections from current time chunk
         analyzers.extend(analyzers_chunk)
-        new_df = pd.concat(analyzers)
-        new_df.to_csv(chunk_pth, index=False)
+        if analyzers: #nothing to save yet if no traces have been processed
+            new_df = drop_duplicate_detections(pd.concat(analyzers))
+            new_df.to_csv(chunk_pth, index=False)
         
 
     
     if len(analyzers) == 0:
         print('WARNING: detections dataframe empty')
-        final_analyzer_df = []
+        final_analyzer_df = pd.DataFrame()
         
     else:
-        final_analyzer_df = pd.concat(analyzers)
+        final_analyzer_df = drop_duplicate_detections(pd.concat(analyzers))
         final_analyzer_df.to_csv(detection_pth,index=False)
     #import pdb; pdb.set_trace()    
     return final_analyzer_df
